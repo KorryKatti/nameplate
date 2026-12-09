@@ -1,0 +1,6 @@
+github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
+github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
+github.com/invaliduser231/fluxer-go v0.2.0 h1:WFjPO56amHgfz7Dx3O9kU0GbPg34TxAWFK4eUrq+OFw=
+github.com/invaliduser231/fluxer-go v0.2.0/go.mod h1:fjiNKZ9e5q3RG01dy83oN+qDSQTXsbA/G8Adhgbam+A=
+github.com/klauspost/compress v1.20.3 h1:zWNoFqq/lSuYQRim3dUXlXeA0IqwuZGicdG5ZTfY5j4=
+github.com/klauspost/compress v1.20.3/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
