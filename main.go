@@ -43,6 +43,52 @@ type Store struct {
 }
 
 var store = &Store{users: map[string]Presence{}}
+var session *fluxer.Session
+var guildID string
+
+var (
+	waitMu sync.Mutex
+	waits  = map[string][]chan Presence{}
+)
+
+func addWaiter(userID string) (chan Presence, bool) {
+	ch := make(chan Presence, 1)
+	waitMu.Lock()
+	waits[userID] = append(waits[userID], ch)
+	first := len(waits[userID]) == 1
+	waitMu.Unlock()
+	return ch, first
+}
+
+func removeWaiter(userID string, ch chan Presence) {
+	waitMu.Lock()
+	defer waitMu.Unlock()
+	list := waits[userID]
+	out := list[:0]
+	for _, c := range list {
+		if c != ch {
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 {
+		delete(waits, userID)
+	} else {
+		waits[userID] = out
+	}
+}
+
+func notifyWaiters(p Presence) {
+	waitMu.Lock()
+	list := waits[p.UserID]
+	delete(waits, p.UserID)
+	waitMu.Unlock()
+	for _, ch := range list {
+		select {
+		case ch <- p:
+		default:
+		}
+	}
+}
 
 var (
 	statsMu             sync.Mutex
@@ -102,7 +148,7 @@ func (s *Store) UpsertIdentity(userID, guildID, username, displayName string) {
 	s.users[userID] = p
 }
 
-func (s *Store) UpsertPresence(userID, guildID, username, displayName, status string, custom *CustomStatus) {
+func (s *Store) UpsertPresence(userID, guildID, username, displayName, status string, custom *CustomStatus) Presence {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -123,6 +169,7 @@ func (s *Store) UpsertPresence(userID, guildID, username, displayName, status st
 	p.CustomStatus = custom
 	p.UpdatedAt = time.Now().UTC()
 	s.users[userID] = p
+	return p
 }
 
 func (s *Store) Get(userID string) (Presence, bool) {
@@ -198,6 +245,7 @@ const (
 	rateListPerMinute  = 10
 	rateCleanupEvery   = 5 * time.Minute
 	rateStaleAfter     = 10 * time.Minute
+	presenceRefreshTTL = 20 * time.Second
 )
 
 // clientIP returns the caller's address for the per-IP bucket.
@@ -374,7 +422,30 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("GET /v1/users/{user_id}", rateLimit(rateUsersPerMinute, func(w http.ResponseWriter, r *http.Request) {
 		incRequests()
 		userID := r.PathValue("user_id")
+
 		p, ok := store.Get(userID)
+		fresh := ok && time.Since(p.UpdatedAt) < presenceRefreshTTL
+
+		// Only refresh when missing/stale. Dedupe: first waiter sends the request.
+		if !fresh && session != nil && guildID != "" {
+			ch, first := addWaiter(userID)
+			if first {
+				_ = session.RequestGuildMembers(r.Context(), fluxer.RequestMembers{
+					GuildID:   guildID,
+					UserIDs:   []string{userID},
+					Presences: true,
+					Limit:     1,
+				})
+			}
+			select {
+			case <-ch:
+			case <-time.After(1500 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+			removeWaiter(userID, ch)
+			p, ok = store.Get(userID)
+		}
+
 		if !ok {
 			incNotFound()
 			writeJSON(w, http.StatusNotFound, apiResponse{
@@ -404,7 +475,7 @@ func main() {
 	loadDotEnv(".env")
 
 	token := strings.TrimSpace(os.Getenv("FLUXER_TOKEN"))
-	guildID := strings.TrimSpace(os.Getenv("GUILD_ID"))
+	guildID = strings.TrimSpace(os.Getenv("GUILD_ID"))
 	port := strings.TrimSpace(os.Getenv("PORT"))
 	if port == "" {
 		port = "8080"
@@ -422,8 +493,6 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	var session *fluxer.Session
 
 	session = &fluxer.Session{
 		Token: token,
@@ -463,7 +532,7 @@ func main() {
 					if p.User.ID == "" {
 						continue
 					}
-					store.UpsertPresence(
+					updated := store.UpsertPresence(
 						p.User.ID,
 						guildID,
 						p.User.Tag(),
@@ -471,6 +540,7 @@ func main() {
 						p.Status,
 						customStatus(p.CustomStatus),
 					)
+					notifyWaiters(updated)
 				}
 
 				incChunk()
@@ -485,7 +555,7 @@ func main() {
 				if p.GuildID != guildID || p.User.ID == "" {
 					return
 				}
-				store.UpsertPresence(
+				updated := store.UpsertPresence(
 					p.User.ID,
 					p.GuildID,
 					p.User.Tag(),
@@ -493,6 +563,7 @@ func main() {
 					p.Status,
 					customStatus(p.CustomStatus),
 				)
+				notifyWaiters(updated)
 				incPresenceUpdate()
 
 			case "PRESENCE_UPDATE_BULK":
@@ -508,7 +579,7 @@ func main() {
 					if p.User.ID == "" {
 						continue
 					}
-					store.UpsertPresence(
+					updated := store.UpsertPresence(
 						p.User.ID,
 						bulk.GuildID,
 						p.User.Tag(),
@@ -516,6 +587,7 @@ func main() {
 						p.Status,
 						customStatus(p.CustomStatus),
 					)
+					notifyWaiters(updated)
 					incPresenceUpdate()
 				}
 			}

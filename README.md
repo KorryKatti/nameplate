@@ -1,26 +1,65 @@
-# Fluxer Presence Reader
+<table>
+  <tr>
+    <td><img src="./icon-jspaint.png" alt="Nameplate icon" width="96" /></td>
+    <td><h1>Nameplate</h1></td>
+  </tr>
+</table>
 
-Small Go tool using [`fluxer-go`](https://github.com/invaliduser231/fluxer-go) that connects to Fluxer and prints the presence of a single guild member.
+## Guidelines
 
-## Setup
+1. Join the [Fluxer guild](https://fluxer.gg/eZdknfJv).
+2. Access the Nameplate API endpoint for your user ID.
+3. You’ll see your presence info in the response.
 
-1. Copy env template and fill values:
+Example:
+
+```bash
+curl https://<nameplate-host>/v1/users/<your_user_id>
+```
+
+---
+
+## API
+
+- `GET /health` — health check
+- `GET /v1/users/{user_id}` — presence for one user
+- `GET /v1/users` — presence for all tracked users
+- `GET /v1/stats` — service stats (JSON)
+- `GET /metrics` — Prometheus metrics (for Grafana)
+
+Responses use a simple JSON envelope:
+
+```json
+{ "success": true, "data": { ... } }
+```
+
+```json
+{ "success": false, "error": "user not found" }
+```
+
+## Config
+
+Environment variables:
+
+| Variable | Required | Description |
+|---|---|---|
+| `FLUXER_TOKEN` | yes | Fluxer bot token |
+| `GUILD_ID` | yes | Guild to monitor |
+| `PORT` | no | HTTP port (default `8080`) |
+| `CACHE_REFRESH_SECONDS` | no | Optional periodic presence re-sync interval |
+
+For local dev, copy `.env.example` to `.env`.
 
 ```bash
 cp .env.example .env
-# set FLUXER_TOKEN, GUILD_ID, and USER_ID in .env
 ```
 
-2. Run:
+## Run
 
 ```bash
 go run .
 ```
 
-## Output
+## Status
 
-Prints one JSON line:
-
-```json
-{"user_id":"...","username":"...","status":"online|idle|dnd|offline/unknown"}
-```
+Work in progress.
