@@ -364,7 +364,19 @@ const landingHTML = `<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Nameplate</title>
+  <title>Nameplate - Fluxer Presence API</title>
+  <meta name="description" content="Nameplate is a small Fluxer presence API. Look up live presence data for users in the Nameplate Fluxer guild via a simple REST endpoint.">
+  <meta name="robots" content="index,follow">
+  <meta name="theme-color" content="#111111">
+  <link rel="canonical" href="https://nameplate.2652589.xyz/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Nameplate">
+  <meta property="og:title" content="Nameplate - Fluxer Presence API">
+  <meta property="og:description" content="A small Fluxer presence API. Fetch live presence data for users in the Nameplate Fluxer guild.">
+  <meta property="og:url" content="https://nameplate.2652589.xyz/">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="Nameplate - Fluxer Presence API">
+  <meta name="twitter:description" content="A small Fluxer presence API. Fetch live presence data for users in the Nameplate Fluxer guild.">
   <style>
     body { font-family: sans-serif; max-width: 760px; margin: 40px auto; padding: 0 16px; line-height: 1.5; color: #e6e6e6; background: #111; }
     a { color: #8ab4ff; }
@@ -412,8 +424,11 @@ const landingHTML = `<!doctype html>
     <li><code>GET /v1/users/{user_id}</code></li>
     <li><code>GET /v1/users</code></li>
     <li><code>GET /v1/stats</code></li>
+    <li><code>GET /metrics</code></li>
     <li><code>GET /health</code></li>
   </ul>
+
+  <p class="muted" style="margin-top: 32px;"><a href="https://github.com/korrykatti/nameplate">GitHub</a></p>
 
   <script>
     async function loadPresence() {
