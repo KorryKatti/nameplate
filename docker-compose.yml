@@ -1,0 +1,13 @@
+services:
+  nameplate:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      FLUXER_TOKEN: ${FLUXER_TOKEN}
+      GUILD_ID: ${GUILD_ID}
+      PORT: "8080"
+      STATS_FILE: /app/data/stats.json
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped

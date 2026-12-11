@@ -5,20 +5,399 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/invaliduser231/fluxer-go"
-	"github.com/invaliduser231/fluxer-go/state"
 )
 
-type PresenceOut struct {
-	UserID   string `json:"user_id"`
-	Username string `json:"username,omitempty"`
-	Status   string `json:"status"`
+type CustomStatus struct {
+	Text  string `json:"text,omitempty"`
+	Emoji string `json:"emoji,omitempty"`
+}
+
+type Presence struct {
+	UserID       string        `json:"user_id"`
+	GuildID      string        `json:"guild_id"`
+	Username     string        `json:"username,omitempty"`
+	DisplayName  string        `json:"display_name,omitempty"`
+	Status       string        `json:"status"`
+	CustomStatus *CustomStatus `json:"custom_status,omitempty"`
+	UpdatedAt    time.Time     `json:"updated_at"`
+}
+
+type Store struct {
+	mu    sync.RWMutex
+	users map[string]Presence
+}
+
+var store = &Store{users: map[string]Presence{}}
+
+var (
+	statsMu             sync.Mutex
+	startedAt           = time.Now().UTC()
+	requestsTotal       int64
+	requestNotFound     int64
+	presenceUpdates     int64
+	chunksReceived      int64
+	lastPresenceEventAt time.Time
+)
+
+func incRequests() {
+	statsMu.Lock()
+	requestsTotal++
+	statsMu.Unlock()
+}
+
+func incNotFound() {
+	statsMu.Lock()
+	requestNotFound++
+	statsMu.Unlock()
+}
+
+func incPresenceUpdate() {
+	statsMu.Lock()
+	presenceUpdates++
+	lastPresenceEventAt = time.Now().UTC()
+	statsMu.Unlock()
+}
+
+func incChunk() {
+	statsMu.Lock()
+	chunksReceived++
+	lastPresenceEventAt = time.Now().UTC()
+	statsMu.Unlock()
+}
+
+func (s *Store) UpsertIdentity(userID, guildID, username, displayName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p := s.users[userID]
+	p.UserID = userID
+	p.GuildID = guildID
+	if username != "" {
+		p.Username = username
+	}
+	if displayName != "" {
+		p.DisplayName = displayName
+	}
+	if p.Status == "" {
+		p.Status = "offline/unknown"
+	}
+	if p.UpdatedAt.IsZero() {
+		p.UpdatedAt = time.Now().UTC()
+	}
+	s.users[userID] = p
+}
+
+func (s *Store) UpsertPresence(userID, guildID, username, displayName, status string, custom *CustomStatus) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p := s.users[userID]
+	p.UserID = userID
+	p.GuildID = guildID
+	if username != "" {
+		p.Username = username
+	}
+	if displayName != "" {
+		p.DisplayName = displayName
+	}
+	status = strings.TrimSpace(status)
+	if status == "" {
+		status = "offline/unknown"
+	}
+	p.Status = status
+	p.CustomStatus = custom
+	p.UpdatedAt = time.Now().UTC()
+	s.users[userID] = p
+}
+
+func (s *Store) Get(userID string) (Presence, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	p, ok := s.users[userID]
+	return p, ok
+}
+
+func (s *Store) List() []Presence {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]Presence, 0, len(s.users))
+	for _, p := range s.users {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].UserID < out[j].UserID
+	})
+	return out
+}
+
+func (s *Store) Counts() map[string]int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	counts := map[string]int{
+		"total":   len(s.users),
+		"online":  0,
+		"idle":    0,
+		"dnd":     0,
+		"offline": 0,
+	}
+	for _, p := range s.users {
+		switch p.Status {
+		case "online", "idle", "dnd":
+			counts[p.Status]++
+		default:
+			counts["offline"]++
+		}
+	}
+	return counts
+}
+
+type apiResponse struct {
+	Success bool   `json:"success"`
+	Data    any    `json:"data,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// --- rate limiting: in-memory token bucket per IP ---
+
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+var (
+	rlMu      sync.Mutex
+	rlBuckets = map[string]*bucket{}
+)
+
+const (
+	rateUsersPerMinute = 60
+	rateListPerMinute  = 10
+	rateCleanupEvery   = 5 * time.Minute
+	rateStaleAfter     = 10 * time.Minute
+)
+
+// clientIP returns the caller's address for the per-IP bucket.
+func clientIP(r *http.Request) string {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return ip
+}
+
+// allow consumes one token for ip. limit is requests per minute.
+// Returns false and how long to wait when the caller is out of tokens.
+func allow(ip string, limit int) (bool, time.Duration) {
+	rlMu.Lock()
+	defer rlMu.Unlock()
+
+	now := time.Now()
+	b := rlBuckets[ip]
+	if b == nil {
+		b = &bucket{tokens: float64(limit)}
+		rlBuckets[ip] = b
+	}
+
+	b.tokens += now.Sub(b.last).Minutes() * float64(limit)
+	if b.tokens > float64(limit) {
+		b.tokens = float64(limit)
+	}
+	b.last = now
+
+	if b.tokens < 1 {
+		retry := time.Duration((1 - b.tokens) / float64(limit) * float64(time.Minute))
+		return false, retry
+	}
+	b.tokens--
+	return true, 0
+}
+
+// rateLimit wraps a handler with a per-IP limit and a Retry-After header.
+func rateLimit(limit int, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ok, retry := allow(clientIP(r), limit)
+		if !ok {
+			if retry < time.Second {
+				retry = time.Second
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
+			writeJSON(w, http.StatusTooManyRequests, apiResponse{
+				Success: false,
+				Error:   "rate limit exceeded",
+			})
+			return
+		}
+		next(w, r)
+	}
+}
+
+// dropStaleLimits removes idle IPs so the bucket map cannot grow forever.
+func dropStaleLimits() {
+	rlMu.Lock()
+	defer rlMu.Unlock()
+
+	now := time.Now()
+	for ip, b := range rlBuckets {
+		if now.Sub(b.last) > rateStaleAfter {
+			delete(rlBuckets, ip)
+		}
+	}
+}
+
+func statsSnapshot() map[string]any {
+	statsMu.Lock()
+	reqs := requestsTotal
+	notFound := requestNotFound
+	updates := presenceUpdates
+	chunks := chunksReceived
+	lastEvent := lastPresenceEventAt
+	statsMu.Unlock()
+
+	counts := store.Counts()
+	uptime := time.Since(startedAt).Round(time.Second).String()
+
+	return map[string]any{
+		"started_at":             startedAt,
+		"uptime":                 uptime,
+		"uptime_seconds":         int64(time.Since(startedAt).Seconds()),
+		"requests_total":         reqs,
+		"requests_not_found":     notFound,
+		"presence_updates":       updates,
+		"chunks_received":        chunks,
+		"last_presence_event_at": lastEvent,
+		"users":                  counts,
+	}
+}
+
+func writeStatsFile(path string) {
+	if path == "" {
+		return
+	}
+	b, err := json.MarshalIndent(statsSnapshot(), "", "  ")
+	if err != nil {
+		log.Printf("stats marshal: %v", err)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		log.Printf("stats dir: %v", err)
+		return
+	}
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		log.Printf("stats write: %v", err)
+	}
+}
+
+func newMux() *http.ServeMux {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, apiResponse{
+			Success: true,
+			Data: map[string]string{
+				"status": "ok",
+			},
+		})
+	})
+
+	mux.HandleFunc("GET /v1/stats", func(w http.ResponseWriter, r *http.Request) {
+		incRequests()
+		writeJSON(w, http.StatusOK, apiResponse{
+			Success: true,
+			Data:    statsSnapshot(),
+		})
+	})
+
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		incRequests()
+		statsMu.Lock()
+		reqs := requestsTotal
+		notFound := requestNotFound
+		updates := presenceUpdates
+		chunks := chunksReceived
+		statsMu.Unlock()
+
+		counts := store.Counts()
+		uptime := time.Since(startedAt).Seconds()
+
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		fmt.Fprintf(w, "# HELP nameplate_up Whether the service is up\n")
+		fmt.Fprintf(w, "# TYPE nameplate_up gauge\n")
+		fmt.Fprintf(w, "nameplate_up 1\n")
+		fmt.Fprintf(w, "# HELP nameplate_uptime_seconds Service uptime in seconds\n")
+		fmt.Fprintf(w, "# TYPE nameplate_uptime_seconds gauge\n")
+		fmt.Fprintf(w, "nameplate_uptime_seconds %f\n", uptime)
+		fmt.Fprintf(w, "# HELP nameplate_tracked_users Tracked users by status\n")
+		fmt.Fprintf(w, "# TYPE nameplate_tracked_users gauge\n")
+		fmt.Fprintf(w, "nameplate_tracked_users{status=\"total\"} %d\n", counts["total"])
+		fmt.Fprintf(w, "nameplate_tracked_users{status=\"online\"} %d\n", counts["online"])
+		fmt.Fprintf(w, "nameplate_tracked_users{status=\"idle\"} %d\n", counts["idle"])
+		fmt.Fprintf(w, "nameplate_tracked_users{status=\"dnd\"} %d\n", counts["dnd"])
+		fmt.Fprintf(w, "nameplate_tracked_users{status=\"offline\"} %d\n", counts["offline"])
+		fmt.Fprintf(w, "# HELP nameplate_http_requests_total HTTP requests handled\n")
+		fmt.Fprintf(w, "# TYPE nameplate_http_requests_total counter\n")
+		fmt.Fprintf(w, "nameplate_http_requests_total %d\n", reqs)
+		fmt.Fprintf(w, "# HELP nameplate_http_not_found_total User lookup not found responses\n")
+		fmt.Fprintf(w, "# TYPE nameplate_http_not_found_total counter\n")
+		fmt.Fprintf(w, "nameplate_http_not_found_total %d\n", notFound)
+		fmt.Fprintf(w, "# HELP nameplate_presence_updates_total Presence updates received\n")
+		fmt.Fprintf(w, "# TYPE nameplate_presence_updates_total counter\n")
+		fmt.Fprintf(w, "nameplate_presence_updates_total %d\n", updates)
+		fmt.Fprintf(w, "# HELP nameplate_member_chunks_total Member chunks received\n")
+		fmt.Fprintf(w, "# TYPE nameplate_member_chunks_total counter\n")
+		fmt.Fprintf(w, "nameplate_member_chunks_total %d\n", chunks)
+	})
+
+	mux.HandleFunc("GET /v1/users/{user_id}", rateLimit(rateUsersPerMinute, func(w http.ResponseWriter, r *http.Request) {
+		incRequests()
+		userID := r.PathValue("user_id")
+		p, ok := store.Get(userID)
+		if !ok {
+			incNotFound()
+			writeJSON(w, http.StatusNotFound, apiResponse{
+				Success: false,
+				Error:   "user not found",
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, apiResponse{
+			Success: true,
+			Data:    p,
+		})
+	}))
+
+	mux.HandleFunc("GET /v1/users", rateLimit(rateListPerMinute, func(w http.ResponseWriter, r *http.Request) {
+		incRequests()
+		writeJSON(w, http.StatusOK, apiResponse{
+			Success: true,
+			Data:    store.List(),
+		})
+	}))
+
+	return mux
 }
 
 func main() {
@@ -26,86 +405,158 @@ func main() {
 
 	token := strings.TrimSpace(os.Getenv("FLUXER_TOKEN"))
 	guildID := strings.TrimSpace(os.Getenv("GUILD_ID"))
-	userID := strings.TrimSpace(os.Getenv("USER_ID"))
+	port := strings.TrimSpace(os.Getenv("PORT"))
+	if port == "" {
+		port = "8080"
+	}
+	statsFile := strings.TrimSpace(os.Getenv("STATS_FILE"))
+	if statsFile == "" {
+		statsFile = "data/stats.json"
+	}
 	if token == "" {
 		log.Fatal("FLUXER_TOKEN is required (set it in environment or .env)")
 	}
 	if guildID == "" {
 		log.Fatal("GUILD_ID is required (set it in environment or .env)")
 	}
-	if userID == "" {
-		log.Fatal("USER_ID is required (set it in environment or .env)")
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	cache := state.New()
 	var session *fluxer.Session
 
 	session = &fluxer.Session{
 		Token: token,
 		Handler: func(event string, data json.RawMessage) {
-			cache.Handle(event, data)
-
 			switch event {
 			case "READY":
+				log.Println("connected to Fluxer gateway")
+				log.Printf("requesting guild members/presences for guild %s", guildID)
 				if err := session.RequestGuildMembers(ctx, fluxer.RequestMembers{
 					GuildID:   guildID,
-					UserIDs:   []string{userID},
+					Query:     "",
+					Limit:     0,
 					Presences: true,
-					Limit:     1,
 				}); err != nil {
 					log.Printf("request members failed: %v", err)
-					stop()
 				}
 
 			case "GUILD_MEMBERS_CHUNK":
 				var chunk fluxer.GuildMembersChunk
 				if err := json.Unmarshal(data, &chunk); err != nil {
-					log.Printf("decode chunk: %v", err)
+					log.Printf("decode members chunk: %v", err)
 					return
 				}
 				if chunk.GuildID != guildID {
 					return
 				}
 
-				status, ok := userStatus(cache, guildID, userID)
-				if !ok {
-					status = "offline/unknown"
-				}
-
-				username := userID
 				for _, m := range chunk.Members {
-					if m.User != nil && m.User.ID == userID {
-						username = m.User.Tag()
-						break
+					userID, username, displayName := memberInfo(m)
+					if userID == "" {
+						continue
 					}
-				}
-				for _, p := range chunk.Presences {
-					if p.User.ID == userID {
-						if name := p.User.Tag(); name != "" {
-							username = name
-						}
-						break
-					}
+					store.UpsertIdentity(userID, guildID, username, displayName)
 				}
 
-				out, err := json.Marshal(PresenceOut{
-					UserID:   userID,
-					Username: username,
-					Status:   status,
-				})
-				if err != nil {
-					log.Printf("marshal json: %v", err)
-					stop()
+				for _, p := range chunk.Presences {
+					if p.User.ID == "" {
+						continue
+					}
+					store.UpsertPresence(
+						p.User.ID,
+						guildID,
+						p.User.Tag(),
+						p.User.DisplayName(),
+						p.Status,
+						customStatus(p.CustomStatus),
+					)
+				}
+
+				incChunk()
+				log.Printf("received members chunk %d/%d (%d members, %d presences)", chunk.ChunkIndex+1, chunk.ChunkCount, len(chunk.Members), len(chunk.Presences))
+
+			case "PRESENCE_UPDATE":
+				var p fluxer.PresenceUpdate
+				if err := json.Unmarshal(data, &p); err != nil {
+					log.Printf("decode presence update: %v", err)
 					return
 				}
-				os.Stdout.Write(append(out, '\n'))
-				stop()
+				if p.GuildID != guildID || p.User.ID == "" {
+					return
+				}
+				store.UpsertPresence(
+					p.User.ID,
+					p.GuildID,
+					p.User.Tag(),
+					p.User.DisplayName(),
+					p.Status,
+					customStatus(p.CustomStatus),
+				)
+				incPresenceUpdate()
+
+			case "PRESENCE_UPDATE_BULK":
+				var bulk fluxer.PresenceUpdateBulk
+				if err := json.Unmarshal(data, &bulk); err != nil {
+					log.Printf("decode presence bulk update: %v", err)
+					return
+				}
+				if bulk.GuildID != guildID {
+					return
+				}
+				for _, p := range bulk.Presences {
+					if p.User.ID == "" {
+						continue
+					}
+					store.UpsertPresence(
+						p.User.ID,
+						bulk.GuildID,
+						p.User.Tag(),
+						p.User.DisplayName(),
+						p.Status,
+						customStatus(p.CustomStatus),
+					)
+					incPresenceUpdate()
+				}
 			}
 		},
 	}
+
+	srv := &http.Server{
+		Addr:    ":" + port,
+		Handler: newMux(),
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
+	go func() {
+		ticker := time.NewTicker(rateCleanupEvery)
+		defer ticker.Stop()
+		for range ticker.C {
+			dropStaleLimits()
+		}
+	}()
+
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			writeStatsFile(statsFile)
+			<-ticker.C
+		}
+	}()
+
+	go func() {
+		log.Printf("http server listening on :%s", port)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("http server: %v", err)
+		}
+	}()
 
 	log.Println("connecting to Fluxer gateway...")
 	if err := session.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -113,16 +564,37 @@ func main() {
 	}
 }
 
-func userStatus(cache *state.Cache, guildID, userID string) (string, bool) {
-	p, ok := cache.Presence(guildID, userID)
-	if !ok {
-		return "", false
+func memberInfo(m fluxer.Member) (id, username, displayName string) {
+	if m.User == nil {
+		return "", "", ""
 	}
-	status := strings.TrimSpace(p.Status)
-	if status == "" {
-		return "offline/unknown", true
+	id = m.User.ID
+	username = m.User.Tag()
+	displayName = m.DisplayName()
+	if username == "" {
+		username = id
 	}
-	return status, true
+	if displayName == "" {
+		displayName = username
+	}
+	return id, username, displayName
+}
+
+func customStatus(custom *fluxer.CustomStatus) *CustomStatus {
+	if custom == nil {
+		return nil
+	}
+	out := &CustomStatus{}
+	if custom.Text != nil {
+		out.Text = *custom.Text
+	}
+	if custom.EmojiName != nil {
+		out.Emoji = *custom.EmojiName
+	}
+	if out.Text == "" && out.Emoji == "" {
+		return nil
+	}
+	return out
 }
 
 func loadDotEnv(path string) {
