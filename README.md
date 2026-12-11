@@ -14,8 +14,10 @@
 Example:
 
 ```bash
-curl https://<nameplate-host>/v1/users/<your_user_id>
+curl https://nameplate.2652589.xyz/v1/users/<your_user_id>
 ```
+
+Live example: [https://nameplate.2652589.xyz/v1/users/1557438173179551744](https://nameplate.2652589.xyz/v1/users/1557438173179551744)
 
 ---
 
@@ -36,6 +38,13 @@ Responses use a simple JSON envelope:
 ```json
 { "success": false, "error": "user not found" }
 ```
+
+## Notes / limitations
+
+- **404 (`user not found`)** usually means the user is not in the configured Fluxer guild, or Nameplate hasn’t seen them yet.
+- Presence is tracked for the configured guild only.
+- Updates are near real-time, but can be briefly stale (small cache/refresh delay).
+- This is a small single-instance service with in-memory state (state resets on restart).
 
 ## Config
 
@@ -62,4 +71,4 @@ go run .
 
 ## Status
 
-Work in progress.
+Live (v1).

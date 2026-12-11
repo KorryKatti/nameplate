@@ -359,8 +359,112 @@ func writeStatsFile(path string) {
 	}
 }
 
+const landingHTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nameplate</title>
+  <style>
+    body { font-family: sans-serif; max-width: 760px; margin: 40px auto; padding: 0 16px; line-height: 1.5; color: #e6e6e6; background: #111; }
+    a { color: #8ab4ff; }
+    code { background: #1e1e1e; padding: 2px 6px; border-radius: 4px; }
+    .row { display: flex; gap: 8px; margin: 16px 0; }
+    input { flex: 1; padding: 10px; border: 1px solid #333; border-radius: 6px; font-size: 14px; background: #1a1a1a; color: #e6e6e6; }
+    button { padding: 10px 14px; border: 0; border-radius: 6px; background: #e6e6e6; color: #111; cursor: pointer; }
+    .card { border: 1px solid #333; border-radius: 10px; padding: 16px; background: #181818; margin-top: 16px; }
+    .label { color: #aaa; font-size: 13px; margin-top: 10px; }
+    .value { font-size: 16px; margin-top: 2px; }
+    .status { display: inline-block; padding: 4px 10px; border-radius: 999px; background: #2a2a2a; font-size: 14px; }
+    pre { background: #181818; border: 1px solid #333; padding: 12px; border-radius: 8px; overflow-x: auto; }
+    .muted { color: #aaa; }
+  </style>
+</head>
+<body>
+  <h1>Nameplate</h1>
+  <p>A small Fluxer presence API.</p>
+
+  <h2>Try it</h2>
+  <p class="muted">Join the <a href="https://fluxer.gg/eZdknfJv">Fluxer guild</a>, then look up a user ID.</p>
+  <div class="row">
+    <input id="userId" value="1557438173179551744" placeholder="Fluxer user ID">
+    <button id="loadBtn">Load presence</button>
+  </div>
+
+  <div class="card" id="card">
+    <div class="label">Status</div>
+    <div class="value"><span class="status" id="status">loading...</span></div>
+    <div class="label">Display name</div>
+    <div class="value" id="displayName">-</div>
+    <div class="label">Username</div>
+    <div class="value" id="username">-</div>
+    <div class="label">Custom status</div>
+    <div class="value" id="customStatus">-</div>
+    <div class="label">Last updated</div>
+    <div class="value" id="updatedAt">-</div>
+  </div>
+
+  <h3>Raw JSON</h3>
+  <pre id="raw">loading...</pre>
+
+  <h2>Endpoints</h2>
+  <ul>
+    <li><code>GET /v1/users/{user_id}</code></li>
+    <li><code>GET /v1/users</code></li>
+    <li><code>GET /v1/stats</code></li>
+    <li><code>GET /health</code></li>
+  </ul>
+
+  <script>
+    async function loadPresence() {
+      const id = document.getElementById('userId').value.trim();
+      const raw = document.getElementById('raw');
+      if (!id) return;
+      raw.textContent = 'loading...';
+      try {
+        const res = await fetch('/v1/users/' + encodeURIComponent(id));
+        const json = await res.json();
+        raw.textContent = JSON.stringify(json, null, 2);
+
+        if (!json.success) {
+          document.getElementById('status').textContent = json.error || 'not found';
+          document.getElementById('displayName').textContent = '-';
+          document.getElementById('username').textContent = '-';
+          document.getElementById('customStatus').textContent = '-';
+          document.getElementById('updatedAt').textContent = '-';
+          return;
+        }
+
+        const d = json.data;
+        document.getElementById('status').textContent = d.status || '-';
+        document.getElementById('displayName').textContent = d.display_name || '-';
+        document.getElementById('username').textContent = d.username || '-';
+        const cs = d.custom_status;
+        let custom = '-';
+        if (cs) {
+          custom = [cs.emoji, cs.text].filter(Boolean).join(' ');
+          if (!custom) custom = '-';
+        }
+        document.getElementById('customStatus').textContent = custom;
+        document.getElementById('updatedAt').textContent = d.updated_at || '-';
+      } catch (e) {
+        raw.textContent = 'error: ' + e.message;
+      }
+    }
+
+    document.getElementById('loadBtn').addEventListener('click', loadPresence);
+    loadPresence();
+  </script>
+</body>
+</html>`
+
 func newMux() *http.ServeMux {
 	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, landingHTML)
+	})
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, apiResponse{
